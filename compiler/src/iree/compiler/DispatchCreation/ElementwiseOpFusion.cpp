@@ -20,7 +20,11 @@
 #include "iree/compiler/DispatchCreation/Passes.h"
 #include "llvm/Support/Debug.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #define DEBUG_TYPE "iree-dispatch-creation-elementwise-op-fusion"
@@ -103,14 +107,195 @@ static bool wouldBroadcastAwayAttentionDimGroup(OpOperand *fusedOperand) {
 }
 
 //===----------------------------------------------------------------------===//
-// GatherFusionPattern
+// Gather fusion
 //===----------------------------------------------------------------------===//
 
-// Specific case. The linalg generic implementation of "gather"
-// cannot be fused because it there is no producer-consumer
-// relationship between the two generics. This is because the indexing
-// is not affine (index values come from a tensor).
 namespace {
+// Fuse a gather of complete weight matrices into the consuming matvec. Keep
+// contiguous positions along K parallel in the first reduction so GPU threads
+// read consecutive elements of each selected weight row.
+struct FuseGatherMatvec final : OpRewritePattern<linalg::BatchMatmulOp> {
+  FuseGatherMatvec(MLIRContext *context, int64_t maxBindingSize)
+      : OpRewritePattern(context), maxBindingSize(maxBindingSize) {}
+
+  LogicalResult matchAndRewrite(linalg::BatchMatmulOp matmul,
+                                PatternRewriter &rewriter) const override {
+    // Sixteen adjacent bf16 weights cover one 32-byte memory sector. This
+    // also keeps the merge reduction smaller than a CUDA subgroup.
+    constexpr int64_t kPartialCount = 16;
+    auto isStaticPlainTensor = [](Type type) {
+      auto shaped = dyn_cast<RankedTensorType>(type);
+      return shaped && shaped.hasStaticShape() && !shaped.getEncoding();
+    };
+    if (!matmul.hasPureTensorSemantics() ||
+        !llvm::all_of(matmul->getOperandTypes(), isStaticPlainTensor) ||
+        matmul.getIndexingMapsArray() !=
+            linalg::BatchMatmulOp::getDefaultIndexingMaps(getContext()) ||
+        !matmul->getDiscardableAttrs().empty()) {
+      return failure();
+    }
+    Value gatheredWeights = matmul.getDpsInputs()[0];
+    Value vector = matmul.getDpsInputs()[1];
+    Value init = matmul.getDpsInits()[0];
+    auto gatheredType = cast<RankedTensorType>(gatheredWeights.getType());
+    auto vectorType = cast<RankedTensorType>(vector.getType());
+    auto resultType = cast<RankedTensorType>(init.getType());
+    auto fill = init.getDefiningOp<linalg::FillOp>();
+    if (vectorType.getDimSize(2) != 1 || !resultType.getElementType().isF32() ||
+        !gatheredType.getElementType().isBF16() ||
+        !vectorType.getElementType().isBF16() || !fill ||
+        !matchPattern(fill.getInputs()[0], m_PosZeroFloat())) {
+      return failure();
+    }
+
+    int64_t batch = gatheredType.getDimSize(0);
+    int64_t rows = gatheredType.getDimSize(1);
+    int64_t width = gatheredType.getDimSize(2);
+    // Partial sums use f32, so require at least a 4x reduction in temporary
+    // bytes compared with materializing the gathered bf16 weights.
+    if (batch == 0 || rows == 0 || width < 8 * kPartialCount ||
+        width % kPartialCount != 0) {
+      return failure();
+    }
+    auto gather = gatheredWeights.getDefiningOp<linalg::GenericOp>();
+    if (!gather || !gatheredWeights.hasOneUse() ||
+        !IREE::Flow::isNonNullAndOutsideDispatch({gather, matmul}) ||
+        gather->getBlock() != matmul->getBlock() ||
+        !gather.hasPureTensorSemantics() || gather.getNumDpsInputs() != 1 ||
+        gather.getNumDpsInits() != 1 || gather.getNumParallelLoops() != 3 ||
+        gather.getNumLoops() != 3) {
+      return failure();
+    }
+    SmallVector<AffineMap> gatherMaps = gather.getIndexingMapsArray();
+    AffineExpr b = rewriter.getAffineDimExpr(0);
+    AffineExpr n = rewriter.getAffineDimExpr(1);
+    AffineExpr lane = rewriter.getAffineDimExpr(2);
+    AffineExpr chunk = rewriter.getAffineDimExpr(3);
+    AffineExpr zero = rewriter.getAffineConstantExpr(0);
+    if (gatherMaps[0] != AffineMap::get(3, 0, b) ||
+        !gatherMaps[1].isIdentity()) {
+      return failure();
+    }
+
+    Block *body = gather.getBody();
+    auto yield = cast<linalg::YieldOp>(body->getTerminator());
+    auto extract = yield.getValues()[0].getDefiningOp<tensor::ExtractOp>();
+    if (!extract || extract->getBlock() != body ||
+        extract.getIndices().size() != 3 ||
+        extract.getTensor().getParentRegion() == &gather.getRegion()) {
+      return failure();
+    }
+    auto row = extract.getIndices()[1].getDefiningOp<linalg::IndexOp>();
+    auto column = extract.getIndices()[2].getDefiningOp<linalg::IndexOp>();
+    if (!row || row->getBlock() != body || row.getDim() != 1 ||
+        !row->hasOneUse() || !column || column->getBlock() != body ||
+        column.getDim() != 2 || !column->hasOneUse() ||
+        !body->getArgument(1).use_empty()) {
+      return failure();
+    }
+    for (Operation &op : body->without_terminator()) {
+      if (&op == extract || &op == row || &op == column) {
+        continue;
+      }
+      // The leading index may be normalized by scalar arithmetic, as in
+      // Torch's handling of negative indices. It must not depend on a row or
+      // column, or read another tensor.
+      if (!isa<arith::ConstantOp, arith::IndexCastOp, arith::IndexCastUIOp,
+               arith::CmpIOp, arith::AddIOp, arith::SelectOp>(op)) {
+        return failure();
+      }
+    }
+    Value indices = gather.getDpsInputs()[0];
+    if (!isStaticPlainTensor(indices.getType()) ||
+        !isStaticPlainTensor(extract.getTensor().getType())) {
+      return failure();
+    }
+    auto indexType = cast<RankedTensorType>(indices.getType());
+    if (!indexType.getElementType().isIntOrIndex()) {
+      return failure();
+    }
+    auto weightType = cast<RankedTensorType>(extract.getTensor().getType());
+    if (weightType.getDimSize(1) != rows || weightType.getDimSize(2) != width) {
+      return failure();
+    }
+    IREE::Flow::CloneableIntoDispatchOptions cloneOptions;
+    cloneOptions.maxDispatchBindingSize = maxBindingSize;
+    if (IREE::Flow::wouldFusionExceedMaxDispatchBindingSize(
+            matmul.getOperation(), gather, cloneOptions)) {
+      return failure();
+    }
+
+    Location loc = matmul.getLoc();
+    Type bf16 = rewriter.getBF16Type();
+    Type f32 = rewriter.getF32Type();
+    int64_t chunks = width / kPartialCount;
+    Value flatVector = tensor::CollapseShapeOp::create(
+        rewriter, loc, vector, SmallVector<ReassociationIndices>{{0}, {1, 2}});
+    auto expandedType =
+        RankedTensorType::get({batch, chunks, kPartialCount}, bf16);
+    Value expandedVector = tensor::ExpandShapeOp::create(
+        rewriter, loc, expandedType, flatVector,
+        SmallVector<ReassociationIndices>{{0}, {1, 2}});
+    Value partialEmpty = tensor::EmptyOp::create(
+        rewriter, loc, {batch, rows, kPartialCount}, f32);
+    Value partialInit =
+        linalg::FillOp::create(rewriter, loc, fill.getInputs()[0], partialEmpty)
+            .getResult(0);
+    using Iterator = utils::IteratorType;
+    auto partials = linalg::GenericOp::create(
+        rewriter, loc, TypeRange{partialInit.getType()},
+        ValueRange{expandedVector, indices}, ValueRange{partialInit},
+        ArrayRef<AffineMap>{
+            AffineMap::get(4, 0, {b, chunk, lane}, getContext()),
+            AffineMap::get(4, 0, b),
+            AffineMap::get(4, 0, {b, n, lane}, getContext())},
+        ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
+                           Iterator::parallel, Iterator::reduction},
+        [&](OpBuilder &builder, Location bodyLoc, ValueRange args) {
+          IRMapping mapping;
+          mapping.map(body->getArgument(0), args[1]);
+          Value rowIndex = linalg::IndexOp::create(builder, bodyLoc, 1);
+          Value laneIndex = linalg::IndexOp::create(builder, bodyLoc, 2);
+          Value chunkIndex = linalg::IndexOp::create(builder, bodyLoc, 3);
+          AffineMap columnMap = AffineMap::get(2, 0, b * kPartialCount + n);
+          Value columnIndex = affine::AffineApplyOp::create(
+              builder, bodyLoc, columnMap, ValueRange{chunkIndex, laneIndex});
+          mapping.map(row.getResult(), rowIndex);
+          mapping.map(column.getResult(), columnIndex);
+          for (Operation &op : body->without_terminator()) {
+            if (&op != row && &op != column) {
+              builder.clone(op, mapping);
+            }
+          }
+          Value weight = arith::ExtFOp::create(
+              builder, bodyLoc, f32, mapping.lookup(extract.getResult()),
+              arith::FastMathFlagsAttr());
+          Value input = arith::ExtFOp::create(builder, bodyLoc, f32, args[0],
+                                              arith::FastMathFlagsAttr());
+          Value product =
+              arith::MulFOp::create(builder, bodyLoc, weight, input);
+          Value sum = arith::AddFOp::create(builder, bodyLoc, args[2], product);
+          linalg::YieldOp::create(builder, bodyLoc, sum);
+        });
+    rewriter.replaceOpWithNewOp<linalg::GenericOp>(
+        matmul, TypeRange{resultType}, partials.getResults(), ValueRange{init},
+        ArrayRef<AffineMap>{rewriter.getMultiDimIdentityMap(3),
+                            AffineMap::get(3, 0, {b, n, zero}, getContext())},
+        ArrayRef<Iterator>{Iterator::parallel, Iterator::parallel,
+                           Iterator::reduction},
+        [](OpBuilder &builder, Location bodyLoc, ValueRange args) {
+          Value sum = arith::AddFOp::create(builder, bodyLoc, args[1], args[0]);
+          linalg::YieldOp::create(builder, bodyLoc, sum);
+        });
+    return success();
+  }
+
+private:
+  int64_t maxBindingSize;
+};
+
+// A gather implemented as a generic can capture its source in tensor.extract,
+// so ordinary elementwise fusion cannot see the producer-consumer edge.
 struct GatherFusionPattern final : OpRewritePattern<tensor::ExtractOp> {
   using Base::Base;
   LogicalResult matchAndRewrite(tensor::ExtractOp extractOp,
@@ -248,6 +433,10 @@ void ElementwiseOpFusionPass::runOnOperation() {
 
   RewritePatternSet linalgFusionPatterns(context);
   linalgFusionPatterns.insert<GatherFusionPattern>(context);
+  if (fuseGatherMatvec && !intraDispatch) {
+    linalgFusionPatterns.insert<FuseGatherMatvec>(context,
+                                                  maxDispatchBindingSize);
+  }
   linalg::populateElementwiseOpsFusionPatterns(linalgFusionPatterns,
                                                fuseElementwiseOpsControlFn);
 

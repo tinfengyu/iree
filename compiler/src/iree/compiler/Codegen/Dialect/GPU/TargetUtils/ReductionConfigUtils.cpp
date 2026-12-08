@@ -19,7 +19,9 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/Support/DebugLog.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "mlir/Interfaces/IndexingMapOpInterface.h"
 #include "mlir/Interfaces/TilingInterface.h"
@@ -613,6 +615,21 @@ checkDispatchForVectorDistribution(Operation *parentOp) {
       return failure();
     }
     if (hasReductionIterator(op)) {
+      // Multiple computed indices can lower to a vector.gather whose indices
+      // have a different layout from the reduction. Use the tile-and-fuse
+      // pipeline for these reductions.
+      if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+        auto hasMultipleComputedIndices = [](tensor::ExtractOp extract) {
+          return llvm::count_if(extract.getIndices(), [](Value index) {
+                   return !isa_and_nonnull<arith::ConstantOp, linalg::IndexOp>(
+                       index.getDefiningOp());
+                 }) > 1;
+        };
+        if (llvm::any_of(generic.getBody()->getOps<tensor::ExtractOp>(),
+                         hasMultipleComputedIndices)) {
+          return failure();
+        }
+      }
       if (linalgOp && failed(checkSingleCombiner(linalgOp))) {
         containsValidReductionOp = false;
         break;

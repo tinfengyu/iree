@@ -116,6 +116,9 @@ def ElementwiseOpFusionPass :
     Option<"maxDispatchBindingSize", "max-dispatch-binding-size", "int64_t",
            /*default=*/"INT64_MAX",
            "Maximum size in bytes of the statically shaped tensors a dispatch binds; do not fuse operations into a dispatch that would then bind more">,
+    Option<"fuseGatherMatvec", "fuse-gather-matvec", "bool",
+           /*default=*/"false",
+           "Fuse single-use weight gathers into batched matrix-vector products">,
   ];
   let dependentDialects = [
     "mlir::affine::AffineDialect",

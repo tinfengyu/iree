@@ -46,6 +46,12 @@ static llvm::cl::opt<bool> clEnableFuseHorizontalContractions(
         "Enables horizontal fusion of contractions with one common operand"),
     llvm::cl::init(false));
 
+static llvm::cl::opt<bool> clEnableFuseGatherMatvec(
+    "iree-dispatch-creation-enable-fuse-gather-matvec",
+    llvm::cl::desc("Fuse single-use weight gathers into batched matrix-vector "
+                   "products"),
+    llvm::cl::init(false));
+
 static llvm::cl::opt<int64_t> clMaxDispatchBindingSize(
     "iree-dispatch-creation-max-dispatch-binding-size",
     llvm::cl::desc("Maximum size in bytes of the statically shaped tensors a "
@@ -183,7 +189,8 @@ static void addDispatchRegionCreationPreprocessingPasses(
                 /*fuseMultiReduction=*/clEnableElementWiseFuseMultiReduction,
                 /*fuseTruncateOps=*/clEnableEarlyTruncFusion,
                 /*fuseBroadcastOps=*/false,
-                /*maxDispatchBindingSize=*/clMaxDispatchBindingSize});
+                /*maxDispatchBindingSize=*/clMaxDispatchBindingSize,
+                /*fuseGatherMatvec=*/clEnableFuseGatherMatvec});
       })
       .addPass(IREE::Flow::createCanonicalizePass)
       .addPass(mlir::createCSEPass)

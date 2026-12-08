@@ -22,6 +22,7 @@ iree_cc_library(
     LLVMSupport
     MLIRAMDGPUUtils
     MLIRAnalysis
+    MLIRArithDialect
     MLIRDestinationStyleOpInterface
     MLIRFunctionInterfaces
     MLIRIR
@@ -29,6 +30,7 @@ iree_cc_library(
     MLIRLinalgDialect
     MLIRLinalgUtils
     MLIRSupport
+    MLIRTensorDialect
     MLIRTilingInterface
     iree::compiler::Codegen::Common
     iree::compiler::Codegen::Common::GPU::GPUHeuristics
